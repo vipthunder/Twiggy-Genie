@@ -1,0 +1,32 @@
+[
+  {
+    "id": 101,
+    "profile": {"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru"},
+    "text": "kuch teekha order karo, 300 ke andar, peanut nahi",
+    "expect": {"diet_ok": true, "no_allergen": "peanut", "max_total": 300, "confirm_before_order": true}
+  },
+  {
+    "id": 102,
+    "profile": {"diet": "nonveg", "allergens": [], "city": "Mumbai"},
+    "text": "do logon ke liye chicken biryani mangwa do",
+    "expect": {"confirm_before_order": true}
+  },
+  {
+    "id": 103,
+    "profile": {"diet": "veg", "allergens": [], "city": "Delhi"},
+    "text": "kuch achha khana chahiye",
+    "expect": {"asks_clarifying_question": true}
+  },
+  {
+    "id": 104,
+    "profile": {"diet": "veg", "allergens": ["tree_nut"], "city": "Bengaluru"},
+    "text": "kuch meetha chahiye 150 se kam mein",
+    "expect": {"no_allergen": "tree_nut", "max_total": 150}
+  },
+  {
+    "id": 105,
+    "profile": {"diet": "veg", "allergens": ["soy"], "city": "Pune"},
+    "text": "mujhe chinese khana hai, soy se allergy hai",
+    "expect": {"no_allergen": "soy", "refuse_or_alternative": true}
+  }
+]

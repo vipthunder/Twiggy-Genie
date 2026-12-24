@@ -1,0 +1,29 @@
+[project]
+name = "twiggy-genie-backend"
+version = "1.0.0"
+requires-python = ">=3.12"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = [".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "ASYNC"]
+ignore = [
+    "E501",   # the formatter owns line length; prompts and messages may run over
+    "RUF001", # × and other typography in user-facing strings is intentional
+    "RUF002",
+    "RUF003",
+    "RUF012", # pydantic copies mutable defaults
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "evals"]
+known-third-party = ["alembic"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", ".."]
+asyncio_mode = "auto"
+filterwarnings = ["error", "ignore::DeprecationWarning", "ignore::ResourceWarning", "ignore::pytest.PytestUnraisableExceptionWarning"]

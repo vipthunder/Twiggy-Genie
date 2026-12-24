@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.db
+*.db-*
+node_modules/
+web/dist/
+*.tsbuildinfo
+evals/cache/
+.DS_Store
+.vercel/
