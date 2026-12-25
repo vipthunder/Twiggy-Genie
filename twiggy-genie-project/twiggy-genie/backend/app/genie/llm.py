@@ -203,6 +203,15 @@ class GeminiProvider(Provider):
         step = Step(usage=Usage(self.model), gemini_parts=[])
         finish = ""
         async for event in self._events(self._url, {"x-goog-api-key": self._key}, body):
+            if error := event.get("error"):
+                try:
+                    code: int | None = int(error.get("code"))
+                except (TypeError, ValueError):
+                    code = None
+                raise LLMError(
+                    f"{self.name}: {error.get('message') or 'stream error'}",
+                    retryable=code in RETRYABLE,
+                )
             if usage := event.get("usageMetadata"):
                 step.usage.input_tokens = usage.get("promptTokenCount", 0)
                 step.usage.output_tokens = usage.get("candidatesTokenCount", 0) + usage.get(
