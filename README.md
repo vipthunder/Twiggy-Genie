@@ -12,7 +12,7 @@ Tell Genie what you feel like eating. It finds dishes that fit your diet, allerg
 
 The website is on Vercel. The backend, including `/mcp`, runs on AWS ECS. The database is Neon Postgres. Connect an MCP client to the live MCP URL with `Authorization: Bearer <token>`. Get a token with `POST https://tw-e87962b3faed4af699e81ddfecdfafc6.ecs.ap-southeast-2.on.aws/api/eval/token`, or create one from the profile menu in the web app.
 
-How it works and why is in [ARCHITECTURE.md](ARCHITECTURE.md).
+How it works and why is in [ARCHITECTURE.md](twiggy-genie-project/twiggy-genie/ARCHITECTURE.md).
 
 ## Run it locally
 
