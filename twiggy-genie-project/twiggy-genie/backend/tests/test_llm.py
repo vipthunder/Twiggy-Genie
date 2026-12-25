@@ -131,6 +131,32 @@ async def test_transient_errors_are_retried() -> None:
     assert items[-1].text == "Hello" and not replies
 
 
+async def test_permanent_sse_error_falls_back_without_retrying() -> None:
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+
+        if "google" in request.url.host:
+            return sse({
+                "error": {
+                    "message": "Insufficient credits",
+                    "code": 402,
+                }
+            })
+
+        return sse({"choices": [{"delta": {"content": "Fallback works"}}]})
+
+    llm = make(handler, groq_api_key="q")
+    items = await run(llm)
+
+    assert items[-1].text == "Fallback works"
+    assert hosts == [
+        "generativelanguage.googleapis.com",
+        "api.groq.com",
+    ]
+
+
 async def test_fallback_to_groq_and_staying_there() -> None:
     hosts: list[str] = []
 
