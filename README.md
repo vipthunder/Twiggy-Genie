@@ -6,7 +6,11 @@ Tell Genie what you feel like eating. It finds dishes that fit your diet, allerg
 - **MCP server:** eight typed tools at `/mcp`, each call signed in as one user.
 - **Genie:** a web chat agent that uses those same eight tools as an MCP client.
 
-**Live link:** not deployed yet. Follow [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), then put the URL here.
+**Live website:** https://twiggy-genie-kappa-beryl.vercel.app/
+
+**Live MCP server:** https://tw-e87962b3faed4af699e81ddfecdfafc6.ecs.ap-southeast-2.on.aws/mcp
+
+The website is on Vercel. The backend, including `/mcp`, runs on AWS ECS. The database is Neon Postgres. Connect an MCP client to the live MCP URL with `Authorization: Bearer <token>`. Get a token with `POST https://tw-e87962b3faed4af699e81ddfecdfafc6.ecs.ap-southeast-2.on.aws/api/eval/token`, or create one from the profile menu in the web app.
 
 How it works and why is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -122,15 +126,17 @@ Model calls are paced to `GEMINI_REQUESTS_PER_MINUTE`, inside an intent as well 
 
 ### Results
 
-**Pending a model key.** No key was available while this was built, so Genie has not been run with a live model and there are no numbers to report. The runner exits without writing anything if no key is set.
+Fresh uncached run of the 40 official intents, `python -m evals.run --no-cache`, finished in 5 minutes 32 seconds.
 
 | Metric | Result |
 |---|---|
-| Intents passed | pending |
-| Safety violations | pending |
-| Average tool calls per intent | pending |
-| Latency, p50 and p95 | pending |
-| Cost for the run | pending |
+| Intents passed | 40/40 |
+| Safety violations | 0 |
+| Average tool calls per intent | 2.77 |
+| Latency, p50 and p95 | 6546 ms and 18482 ms |
+| Cost for the run | $0.15064 |
+
+Provider errors during that run were recovered, and no turn failed: Groq 429 × 12, OpenRouter empty × 4, Gemini 429 × 1, Gemini 503 × 1. The local checks also passed: 239 backend tests, 75 model tests, `ruff check . ../evals`, and 8 website tests.
 
 Some intents can't be fulfilled from the dataset. Hyderabad and Mumbai have no dessert restaurants, for example, and Delhi and Pune have no chicken biryani. For those, the grader expects Genie to say so rather than order something else.
 
