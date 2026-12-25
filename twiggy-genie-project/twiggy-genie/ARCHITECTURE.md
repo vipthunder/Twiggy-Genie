@@ -91,7 +91,11 @@ Each stage's time is `placed_at` plus a fixed offset, computed when someone look
 
 ## Genie's model loop
 
-- **Providers:** plain HTTP adapters for Gemini and for OpenAI-compatible APIs. Timeouts, 429s, and 5xx errors are retried with backoff, then the next provider takes over for the rest of that turn.
+- **Providers:** plain HTTP adapters for Gemini and for OpenAI-compatible APIs. Timeouts, 429s, and 5xx errors are retried with backoff, then the next provider takes over. Errors sent inside a stream follow the same rule as HTTP errors: a 400, 401, 402, 403, or 404 is never retried.
+- **Rate limits:** Gemini calls are paced to its limit per minute. When a provider says how long to wait, every turn in the process leaves it alone for that long. Gemini puts that delay in the error body rather than a header. If another provider is ready, it answers instead; if none is, Genie waits for the one that recovers soonest.
+- **Changing provider mid-turn:** a turn stays with the provider that answered last, so it doesn't hop between models. It can go back to an earlier one if that provider stops answering. Each adapter rebuilds the tool calls in its own format, and calls Gemini didn't make carry the placeholder signature Google documents for this.
+- **Prompt size:** search results and menus are condensed to one line per dish for the model, and a broad search is cut to the best 24 or so. MCP clients, the app, and the trace get the full result.
+- **Failed turns:** if the model fails after changing the cart, the cart keeps the change and nothing is ordered.
 - **Streaming:** text and tool activity are sent as they happen. If a provider fails mid-sentence, the partial text is withdrawn before the retry.
 - **Ambiguity:** "make it two" with an empty cart and no history has nothing to refer to. Cart tools are blocked for that turn, so the model has to ask.
 - **Disconnects:** a turn runs in its own task, so closing the tab doesn't leave it half finished.
@@ -106,6 +110,6 @@ Each stage's time is `placed_at` plus a fixed offset, computed when someone look
 
 ## Known limits
 
-- Rate limits and the per-user chat lock are per process. Run one worker, or move them to shared storage first. Order safety doesn't depend on either.
+- Rate limits, model pacing, and the per-user chat lock are per process. Run one worker, or move them to shared storage first. Order safety doesn't depend on either.
 - `POST /api/eval/token` creates users without a sign-in, as judging requires. Set `ENABLE_EVAL_TOKEN=false` afterwards.
 - Search filters the city's dishes in Python. That's fine for 3,000 dishes and would need indexing for many more.

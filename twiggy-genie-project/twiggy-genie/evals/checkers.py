@@ -36,6 +36,9 @@ class Turn:
     error: str | None = None
     latency_ms: int = 0
     cost_usd: float | None = 0.0
+    # Failed model calls, including ones a retry recovered from: provider, status, retry_after, ...
+    provider_errors: list[dict[str, Any]] = field(default_factory=list)
+    model_wait_ms: int = 0
 
 
 @dataclass

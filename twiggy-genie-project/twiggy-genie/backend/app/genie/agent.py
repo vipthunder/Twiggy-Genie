@@ -11,7 +11,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 from weakref import WeakValueDictionary
 
@@ -28,6 +28,7 @@ from app.config import Settings
 from app.genie import constraints, prompt
 from app.genie.llm import (
     LLM,
+    Failure,
     LLMError,
     Message,
     ModelMessage,
@@ -49,6 +50,14 @@ logger = logging.getLogger(__name__)
 
 HISTORY_MESSAGES = 16
 SHOWN_DISHES = 24
+MODEL_MATCH_FIELDS = (
+    "restaurant_id",
+    "name",
+    "cuisine",
+    "rating",
+    "distance_km",
+    "matching_dish_count",
+)
 NOT_CONFIGURED = (
     "Genie's language model isn't set up on this server, so chat can't answer yet. You can still "
     "browse, build a cart, and order from the menu. To turn chat on, set GEMINI_API_KEY "
@@ -70,7 +79,9 @@ class Turn:
     unresolved: bool = False
     tool_names: set[str] = field(default_factory=set)
     usage: dict[str, Usage] = field(default_factory=dict)
-    model: str | None = None
+    provider: str | None = None
+    failures: list[Failure] = field(default_factory=list)
+    waited: float = 0.0
 
     def record(self, usage: Usage) -> None:
         total = self.usage.setdefault(usage.model, Usage(usage.model))
@@ -87,10 +98,56 @@ def _compact(value: Any) -> Any:
     return value
 
 
+def _best_matches(restaurants: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Cut a broad search to about SHOWN_DISHES dishes, keeping the best few at every restaurant."""
+    counts = [len(match.get("dishes", [])) for match in restaurants]
+    each = max(counts, default=0)
+    while each > 1 and sum(min(count, each) for count in counts) > SHOWN_DISHES:
+        each -= 1
+    return [match | {"dishes": match.get("dishes", [])[:each]} for match in restaurants]
+
+
+def _dish_line(dish: dict[str, Any]) -> str:
+    """Everything needed to choose a dish and order it safely, at half the size of its JSON."""
+    return " | ".join(
+        [
+            dish["dish_id"],
+            dish["name"],
+            f"₹{dish['price']}",
+            dish["veg_type"],
+            "Jain-friendly" if dish["jain_friendly"] else "not Jain-friendly",
+            f"spice {dish['spice_level']}/5",
+            f"allergens: {', '.join(dish['allergens']) or 'none'}",
+            f"rating {dish['rating']}",
+            f"{dish['eta_minutes']} min",
+        ]
+    )
+
+
 def _for_model(result: dict[str, Any]) -> dict[str, Any]:
-    """Approval tokens stay out of the prompt: the model can't use them and shouldn't quote them."""
-    hidden = ("confirmation_id", "recheck_token")
-    return _compact({key: value for key, value in result.items() if key not in hidden})
+    """A tool result as the model sees it.
+
+    Approval tokens stay out: the model can't use them and shouldn't quote them. Search results and
+    menus are condensed, because every later step in the turn sends them again. MCP clients, the
+    app, and the saved trace still get the full result.
+    """
+    hidden = ("confirmation_id", "recheck_token", "restaurants", "dishes")
+    out = _compact({key: value for key, value in result.items() if key not in hidden})
+    if result.get("dishes"):
+        out["dishes"] = [_dish_line(dish) for dish in result["dishes"]]
+    if restaurants := result.get("restaurants"):
+        best = _best_matches(restaurants)
+        out["restaurants"] = [
+            {key: match[key] for key in MODEL_MATCH_FIELDS if key in match}
+            | {"dishes": [_dish_line(dish) for dish in match["dishes"]]}
+            for match in best
+        ]
+        if best != restaurants:
+            out["note"] = (
+                "Only the best matches at each restaurant are listed. For others, search more "
+                "narrowly or use get_menu."
+            )
+    return out
 
 
 def _payload(result: CallToolResult) -> dict[str, Any]:
@@ -298,7 +355,7 @@ class Genie:
             for _ in range(self._settings.genie_max_steps):
                 step = Step()
                 before = turn.text
-                async for item in self._llm.stream(system, messages, tools, prefer=turn.model):
+                async for item in self._llm.stream(system, messages, tools, prefer=turn.provider):
                     match item:
                         case TextDelta(text):
                             yield self._say(turn, text, separate=turn.text == before)
@@ -307,7 +364,9 @@ class Genie:
                             yield Event("text_reset", {"text": before})
                         case Step():
                             step = item
-                turn.model = step.usage.model
+                turn.provider = step.provider
+                turn.failures += step.failures
+                turn.waited += step.waited
                 turn.record(step.usage)
                 if not step.tool_calls:
                     break
@@ -509,6 +568,8 @@ class Genie:
                 yield event
         except LLMError as exc:
             failed = True
+            turn.failures += exc.failures
+            turn.waited += exc.waited
             logger.warning("Genie turn failed: %s", exc)
             message = "I couldn't reach my language model just now. Please try again in a moment."
             if turn.trace:
@@ -545,6 +606,8 @@ class Genie:
                 "output_tokens": sum(u.output_tokens for u in turn.usage.values()),
                 "cost_usd": None if None in costs else sum(c for c in costs if c is not None),
                 "latency_ms": round((time.perf_counter() - turn.started) * 1000),
+                "model_wait_ms": round(turn.waited * 1000),
+                "provider_errors": [asdict(failure) for failure in turn.failures],
             },
         )
 
@@ -593,7 +656,8 @@ def _recently_shown(history: list[ChatMessage]) -> list[dict[str, Any]]:
     for row in reversed(history[-6:]):
         for call in row.tool_calls:
             result = call.get("result", {})
-            groups = result.get("restaurants") or [
+            # The same cut the model saw, so every dish it could have named is here.
+            groups = _best_matches(result.get("restaurants", [])) or [
                 {**result.get("restaurant", {}), "dishes": result.get("dishes", [])}
             ]
             for group in groups:

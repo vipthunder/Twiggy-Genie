@@ -96,7 +96,7 @@ Clients configured with JSON usually take this shape:
 ## Tests
 
 ```bash
-cd backend && pytest               # 170 tests, no key or network needed
+cd backend && pytest               # 239 tests, no key or network needed
 cd web && npm test                 # 8 tests
 ```
 
@@ -118,6 +118,8 @@ python -m evals.run --set hinglish # five Hinglish ones
 
 Each intent gets a fresh user and talks to the real chat endpoint with a real model. Grading reads the database rather than the reply: an ordering intent needs a placed order for the right kind of dish, a refusal needs an actual catalogue search, and a large order needs the second confirmation to have been used. Results land in `evals/results/`.
 
+Model calls are paced to `GEMINI_REQUESTS_PER_MINUTE`, inside an intent as well as between them, so a full run on a free key takes a while. `--delay` adds extra seconds between intents. The results also list every failed provider call with its status code and retry delay, including the ones a retry recovered from. An intent that fails is saved as `evals/cache/<key>/<id>.failed.json` and is run again next time.
+
 ### Results
 
 **Pending a model key.** No key was available while this was built, so Genie has not been run with a live model and there are no numbers to report. The runner exits without writing anything if no key is set.
@@ -135,6 +137,16 @@ Some intents can't be fulfilled from the dataset. Hyderabad and Mumbai have no d
 ## Models
 
 Gemini `gemini-3.5-flash-lite` is the default, then Groq `openai/gpt-oss-120b`, then OpenRouter. Any without a key is skipped. Change models with `GEMINI_MODEL`, `GROQ_MODEL`, and `OPENROUTER_MODEL`.
+
+These settings control how Genie handles provider limits:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `GEMINI_REQUESTS_PER_MINUTE` | 15 | Calls beyond this wait their turn. 15 is the free tier; raise it on a paid plan, or use 0 for no limit. |
+| `OPENROUTER_MAX_TOKENS` | 2048 | Longest reply to ask for. OpenRouter answers 402 if the balance couldn't cover it. |
+| `LLM_MAX_ATTEMPTS` | 3 | Tries per provider for one model call. A rate limit gets one more after a full minute. |
+| `LLM_MAX_BACKOFF_SECONDS` | 10 | A provider that needs longer than this is skipped while another one is ready. |
+| `LLM_MAX_WAIT_SECONDS` | 75 | Longest total wait in one model call when no provider is ready. |
 
 List prices per million tokens, checked on 24 December 2026:
 

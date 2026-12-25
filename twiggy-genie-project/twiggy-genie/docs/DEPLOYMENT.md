@@ -20,6 +20,7 @@ You don't need to create tables. The backend migrates and loads the dataset each
 |---|---|
 | `DATABASE_URL` | The Neon string |
 | `GEMINI_API_KEY` | From Google AI Studio |
+| `GEMINI_REQUESTS_PER_MINUTE` | Your key's limit. The default, 15, is the free tier |
 | `GROQ_API_KEY` | Optional fallback |
 | `CORS_ORIGINS` | Your Vercel URL, added in step 3 |
 | `PUBLIC_BASE_URL` | This service's `https://` URL |
@@ -64,6 +65,7 @@ python -m evals.run
 | Browser reports a CORS error | `CORS_ORIGINS` doesn't match the site's address exactly. |
 | Chat says no model is set up | No model key is set on the backend, or it hasn't restarted since. |
 | Chat can't reach the model | The key is wrong or out of quota. The backend log has the provider's status code. |
+| Chat sometimes pauses for up to a minute | Every provider is at its limit per minute. Add a fallback key, or raise `GEMINI_REQUESTS_PER_MINUTE` if your plan allows more. |
 
 ## Other hosts
 

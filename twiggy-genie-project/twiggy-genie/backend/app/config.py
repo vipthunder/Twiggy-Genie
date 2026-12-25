@@ -66,10 +66,18 @@ class Settings(BaseSettings):
     openrouter_api_key: str = ""
     openrouter_model: str = "google/gemini-3.5-flash-lite"
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    # OpenRouter checks that the balance covers the largest reply allowed, which is 65,536 tokens for
+    # some models. Groq gets no limit because it counts this number against its tokens per minute.
+    openrouter_max_tokens: int = Field(default=2048, ge=0)
+    # Gemini's free tier allows 15. Calls beyond this wait their turn; 0 means no limit.
+    gemini_requests_per_minute: int = Field(default=15, ge=0)
     llm_timeout_seconds: float = 60.0
-    llm_max_attempts: int = 3
-    llm_backoff_seconds: float = 1.0
-    llm_max_backoff_seconds: float = 10.0
+    llm_max_attempts: int = Field(default=3, ge=1)
+    llm_backoff_seconds: float = Field(default=1.0, ge=0, allow_inf_nan=False)
+    # A provider that needs longer than this is skipped while another one is ready.
+    llm_max_backoff_seconds: float = Field(default=10.0, ge=0, allow_inf_nan=False)
+    # Longest total wait inside one model call when no provider is ready. Limits reset each minute.
+    llm_max_wait_seconds: float = Field(default=75.0, ge=0, allow_inf_nan=False)
     genie_max_steps: int = 10
     chat_turns_per_minute: int = 30
     auth_attempts_per_minute: int = 20

@@ -19,7 +19,7 @@ from app.clock import Clock
 from app.commerce.service import CommerceService
 from app.config import REPO_ROOT, Settings
 from app.db import make_engine, make_session_factory
-from app.genie.llm import LLMError, Step, TextDelta, ToolCall, Usage
+from app.genie.llm import Failure, LLMError, Step, TextDelta, ToolCall, Usage
 from app.main import create_app
 from app.schemas import EvalProfileIn, ProfileIn
 from app.seed import drop_all, migrate, seed
@@ -54,8 +54,10 @@ class ScriptedLLM:
         self.script.append(Step(tool_calls=[ToolCall(f"c{len(self.script)}", name, arguments)]))
         return self
 
-    def fail(self) -> "ScriptedLLM":
-        self.script.append(LLMError("scripted outage"))
+    def fail(self, *failures: Failure) -> "ScriptedLLM":
+        error = LLMError("scripted outage")
+        error.failures = list(failures)
+        self.script.append(error)
         return self
 
     async def stream(self, system, messages, tools, *, prefer=None):  # type: ignore[no-untyped-def]

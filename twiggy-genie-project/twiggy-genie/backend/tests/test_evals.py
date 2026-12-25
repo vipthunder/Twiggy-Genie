@@ -162,6 +162,31 @@ def test_harness_end_to_end_with_a_scripted_model(llm, tmp_path, monkeypatch, ca
     assert "PASS   8" in capsys.readouterr().out
 
 
+def test_failed_intents_keep_their_provider_errors_and_are_run_again(
+    llm, tmp_path, monkeypatch, capsys
+) -> None:
+    from app.genie.llm import Failure
+
+    monkeypatch.setattr(run, "CACHE", tmp_path / "cache")
+    llm.providers = []
+    arguments = ["--ids", "25", "--out", str(tmp_path)]
+    llm.fail(Failure("Gemini", "gemini-3.5-flash-lite", "http", 429, 35.0))
+    assert run.main(arguments, llm=llm) == 1
+    assert "Gemini 429, retry after 35.0 s" in capsys.readouterr().out
+
+    saved = json.loads((tmp_path / "official.json").read_text())
+    error = saved["results"][0]["outcome"]["turns"][0]["provider_errors"][0]
+    assert (error["status"], error["retry_after"]) == (429, 35.0)
+    assert saved["summary"]["provider_errors"] == {"Gemini 429": 1}
+    assert "Gemini 429 × 1" in (tmp_path / "official.md").read_text()
+    [kept] = (tmp_path / "cache").rglob("*.json")
+    assert kept.name == "25.failed.json"
+
+    llm.say("What are you in the mood for?")
+    assert run.main(arguments, llm=llm) == 0, "a failure is never replayed"
+    assert [path.name for path in (tmp_path / "cache").rglob("*.json")] == ["25.json"]
+
+
 def test_no_key_means_no_numbers(tmp_path, monkeypatch, capsys) -> None:
     from app.config import Settings
     from app.genie.llm import LLM

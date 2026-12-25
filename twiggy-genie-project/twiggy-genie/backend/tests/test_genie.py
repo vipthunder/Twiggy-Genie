@@ -4,7 +4,8 @@ import json
 
 import pytest
 
-from app.genie.llm import ModelMessage, ToolMessage
+from app.genie.agent import SHOWN_DISHES
+from app.genie.llm import Failure, ModelMessage, ToolMessage
 
 
 class Chat:
@@ -259,8 +260,58 @@ def test_outage_is_reported_and_recoverable(chat, llm) -> None:
     reply = chat.say("a masala dosa")
     assert reply.first("error")["code"] == "model_unavailable"
     assert reply.first("done")["ok"] is False
+    assert [item["dish_id"] for item in chat.cart()["items"]] == ["D0001"], "the cart is kept"
     chat.say("yes")
     assert chat.orders() == []
+
+
+def test_provider_failures_are_reported_without_their_messages(chat, llm) -> None:
+    failure = Failure("Groq", "openai/gpt-oss-120b", "http", 429, 12.0)
+    llm.call("view_cart").fail(failure)
+    done = chat.say("what's in my cart?").first("done")
+    assert done["provider_errors"] == [
+        {
+            "provider": "Groq",
+            "model": "openai/gpt-oss-120b",
+            "kind": "http",
+            "status": 429,
+            "retry_after": 12.0,
+        }
+    ]
+
+
+def test_the_model_gets_condensed_results_and_everyone_else_the_full_ones(chat, llm) -> None:
+    llm.call("search_restaurants").call("get_menu", restaurant_id="R001").say("Lots.")
+    search, menu = (
+        data["result"] for name, data in chat.say("what's good?").events if name == "tool_end"
+    )
+    assert sum(len(match["dishes"]) for match in search["restaurants"]) == 50
+    assert "prep_minutes" in search["restaurants"][0]["dishes"][0]
+
+    results = [
+        message.results[0][1]
+        for message in llm.requests[-1]["messages"]
+        if isinstance(message, ToolMessage)
+    ]
+    for full, sent in zip((search, menu), results, strict=True):
+        assert len(json.dumps(sent, ensure_ascii=False)) < len(json.dumps(full)) * 0.65
+    sent_search, sent_menu = results
+    assert len(sent_search["restaurants"]) == 10 and "get_menu" in sent_search["note"]
+    assert sum(len(match["dishes"]) for match in sent_search["restaurants"]) <= SHOWN_DISHES
+
+    assert len(sent_menu["dishes"]) == len(menu["dishes"]) and "note" not in sent_menu
+    for dish, line in zip(menu["dishes"], sent_menu["dishes"], strict=True):
+        assert line.startswith(f"{dish['dish_id']} | {dish['name']} | ₹{dish['price']} | ")
+        allergens = ", ".join(dish.get("allergens", [])) or "none"
+        jain = "Jain-friendly" if dish["jain_friendly"] else "not Jain-friendly"
+        assert f"| {dish['veg_type']} | {jain} | spice {dish['spice_level']}/5 |" in line
+        assert f"| allergens: {allergens} |" in line
+
+    llm.say("Which one?")
+    chat.say("the last one")
+    for match in sent_search["restaurants"]:
+        for line in match["dishes"]:
+            assert line.split(" | ")[0] in llm.requests[-1]["system"]
 
 
 def test_unknown_tools_and_bad_arguments_do_not_break_the_turn(chat, llm) -> None:

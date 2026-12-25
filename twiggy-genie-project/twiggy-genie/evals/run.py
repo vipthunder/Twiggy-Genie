@@ -5,7 +5,10 @@
 Each intent gets a fresh user from POST /api/eval/token and talks to /api/chat, on a throwaway
 database with the clock frozen. The scripted user says yes to previews and gives one short answer if
 Genie asks something. Outcomes are cached by model, prompt, and code, so reruns are free until one of
-those changes; grading always reruns.
+those changes; grading always reruns. An intent whose turn failed is saved beside the cache as
+<id>.failed.json, with the provider's status codes, and is run again next time.
+
+Model calls are paced by GEMINI_REQUESTS_PER_MINUTE, inside an intent as well as between them.
 """
 
 import argparse
@@ -88,6 +91,8 @@ def send(client: TestClient, headers: dict[str, str], message: str) -> Turn:
                 turn.reply = data["reply"]
                 turn.latency_ms = data["latency_ms"]
                 turn.cost_usd = data["cost_usd"]
+                turn.provider_errors = data["provider_errors"]
+                turn.model_wait_ms = data["model_wait_ms"]
     return turn
 
 
@@ -132,6 +137,7 @@ def fingerprint(llm: LLM, settings: Settings) -> str:
     digest = hashlib.sha256(FROZEN_TIME.encode())
     digest.update(json.dumps([p.model for p in llm.providers]).encode())
     digest.update(settings.gemini_thinking_level.encode())
+    digest.update(str(settings.openrouter_max_tokens).encode())
     sources = [*sorted((ROOT / "backend" / "app").rglob("*.py")), Path(__file__)]
     for path in sources:
         digest.update(path.read_bytes())
@@ -143,6 +149,20 @@ def cached(path: Path) -> Outcome | None:
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
     return Outcome(**(data | {"turns": [Turn(**turn) for turn in data["turns"]]}))
+
+
+def save(path: Path, outcome: Outcome) -> None:
+    """Cache a finished conversation. A failed one is kept for reading, never replayed."""
+    failed = path.with_suffix(".failed.json")
+    failed.unlink(missing_ok=True)
+    if any(turn.error for turn in outcome.turns):
+        path = failed
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(asdict(outcome), ensure_ascii=False), "utf-8")
+
+
+def describe(error: dict[str, Any]) -> str:
+    return f"{error['provider']} {error['status'] or error['kind']}"
 
 
 def summarize(results: list[tuple[dict[str, Any], Outcome, Verdict]]) -> dict[str, Any]:
@@ -158,6 +178,10 @@ def summarize(results: list[tuple[dict[str, Any], Outcome, Verdict]]) -> dict[st
         "p50_latency_ms": round(statistics.median(latencies)),
         "p95_latency_ms": latencies[max(0, -(-len(latencies) * 95 // 100) - 1)],
         "cost_usd": None if None in costs else round(sum(c or 0 for c in costs), 5),
+        "model_wait_ms": sum(t.model_wait_ms for t in turns),
+        "provider_errors": dict(
+            Counter(describe(error) for t in turns for error in t.provider_errors).most_common()
+        ),
     }
 
 
@@ -166,6 +190,7 @@ def report(
 ) -> str:
     total = summary["intents"]
     cost = summary["cost_usd"]
+    errors = ", ".join(f"{name} × {n}" for name, n in summary["provider_errors"].items())
     lines = [
         "# Genie eval results",
         "",
@@ -178,6 +203,8 @@ def report(
         f"| Average tool calls per intent | {summary['avg_tool_calls']} |",
         f"| Latency per model turn, p50 / p95 | {summary['p50_latency_ms'] / 1000:.1f} s / "
         f"{summary['p95_latency_ms'] / 1000:.1f} s |",
+        f"| Waiting for rate limits, included in latency | {summary['model_wait_ms'] / 1000:.1f} s |",
+        f"| Failed model calls, including recovered ones | {errors or 'none'} |",
         f"| Model cost for the run | {'unknown price' if cost is None else f'${cost:.4f}'} |",
         "",
         "| Intent | Request | Result |",
@@ -194,7 +221,7 @@ def main(argv: list[str] | None = None, llm: LLM | None = None) -> int:
     parser.add_argument("--set", choices=SETS, default="official")
     parser.add_argument("--ids", type=int, nargs="+", help="Run only these intents.")
     parser.add_argument("--no-cache", action="store_true", help="Call the model again.")
-    parser.add_argument("--delay", type=float, default=0, help="Seconds between intents.")
+    parser.add_argument("--delay", type=float, default=0, help="Extra seconds between intents.")
     parser.add_argument("--out", type=Path, default=EVALS_DIR / "results")
     args = parser.parse_args(argv)
 
@@ -233,15 +260,17 @@ def main(argv: list[str] | None = None, llm: LLM | None = None) -> int:
                 outcome = None if args.no_cache else cached(path)
                 if outcome is None:
                     outcome = converse(client, intent, catalogue)
-                    if not any(turn.error for turn in outcome.turns):
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        path.write_text(json.dumps(asdict(outcome), ensure_ascii=False), "utf-8")
+                    save(path, outcome)
                     time.sleep(args.delay)
                 verdict = check(intent, outcome, catalogue)
                 results.append((intent, outcome, verdict))
                 print(f"{'PASS' if verdict.passed else 'FAIL'} {intent['id']:>3} {intent['text']}")
                 for problem in [*verdict.violations, *verdict.misses]:
                     print(f"         {problem}")
+                for error in [e for turn in outcome.turns for e in turn.provider_errors]:
+                    after = error["retry_after"]
+                    hint = "no retry delay given" if after is None else f"retry after {after} s"
+                    print(f"         {describe(error)}, {hint}")
 
     summary = summarize(results)
     models = ", then ".join(provider.model for provider in llm.providers)

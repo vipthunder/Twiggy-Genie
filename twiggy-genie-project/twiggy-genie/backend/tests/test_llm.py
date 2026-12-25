@@ -6,20 +6,25 @@ from datetime import date
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from app.config import Settings
 from app.genie.llm import (
     LLM,
+    RATE_WINDOW_SECONDS,
+    Failure,
     LLMError,
     LLMNotConfigured,
     ModelMessage,
     Restart,
     Step,
     TextDelta,
+    ToolCall,
     ToolMessage,
     ToolSpec,
     Usage,
     UserMessage,
+    _parse_retry_after,
     cost_usd,
 )
 
@@ -170,7 +175,7 @@ async def test_fallback_to_groq_and_staying_there() -> None:
     step = (await run(llm))[-1]
     assert step.usage.model == "openai/gpt-oss-120b"
     assert [h.split(".")[-2] for h in hosts] == ["googleapis"] * 3 + ["groq"]
-    await run(llm, prefer=step.usage.model)
+    await run(llm, prefer=step.provider)
     assert hosts[-1] == "api.groq.com" and len(hosts) == 5
 
 
@@ -260,7 +265,8 @@ async def test_gemini_429_respects_retry_after(monkeypatch) -> None:  # type: ig
     assert hosts == ["generativelanguage.googleapis.com", "api.groq.com"]
     assert sleeps == []
 
-    # Without a fallback provider, Retry-After is capped at llm_max_backoff_seconds.
+    # Without a fallback provider, the whole Retry-After is waited out. Asking sooner would only be
+    # refused again.
     sleeps.clear()
     replies = [
         httpx.Response(429, headers={"Retry-After": "60"}),
@@ -270,7 +276,7 @@ async def test_gemini_429_respects_retry_after(monkeypatch) -> None:  # type: ig
         make(lambda _: replies.pop(0), llm_backoff_seconds=1.0, llm_max_backoff_seconds=10.0)
     )
     assert items[-1].text == "Eventually ok"
-    assert sleeps == [10.0]
+    assert sleeps == [60.0]
 
 
 async def test_gemini_429_retry_after_http_date_and_invalid(monkeypatch) -> None:  # type: ignore[no-untyped-def]
@@ -370,3 +376,313 @@ async def test_gemini_permanent_400_falls_back_without_sleeping(monkeypatch) -> 
     assert items[-1].text == "Fallback after 400"
     assert hosts == ["generativelanguage.googleapis.com", "api.groq.com"]
     assert sleeps == []
+
+
+# --- Rate limits ---
+
+
+class FakeTime:
+    """A clock that only moves when something sleeps on it."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.sleeps: list[float] = []
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def fake_time(monkeypatch) -> FakeTime:  # type: ignore[no-untyped-def]
+    fake = FakeTime()
+    monkeypatch.setattr("app.genie.llm.monotonic", lambda: fake.now)
+    monkeypatch.setattr("app.genie.llm.asyncio.sleep", fake.sleep)
+    return fake
+
+
+class Providers:
+    """Answers per provider from a queue; an empty queue means a plain success."""
+
+    def __init__(self, **replies: list[httpx.Response]) -> None:
+        self.replies = replies
+        self.calls: list[str] = []
+        self.bodies: list[dict] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        name = "gemini" if "google" in host else "groq" if "groq" in host else "openrouter"
+        self.calls.append(name)
+        self.bodies.append(json.loads(request.content))
+        if queue := self.replies.get(name):
+            return queue.pop(0)
+        if name == "gemini":
+            return sse(gemini({"text": "gemini"}))
+        return sse({"choices": [{"delta": {"content": name}}]})
+
+
+def gemini_429(delay: str = "34s", window: str = "PerMinute") -> httpx.Response:
+    """The shape Gemini really sends: no Retry-After header, the wait is in the body."""
+    quota = f"GenerateRequests{window}PerProjectPerModel-FreeTier"
+    details = [
+        {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{"quotaId": quota}]},
+        {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay},
+    ]
+    return httpx.Response(429, json={"error": {"code": 429, "details": details}})
+
+
+def limited(seconds: str) -> httpx.Response:
+    return httpx.Response(429, headers={"Retry-After": seconds})
+
+
+async def test_gemini_retry_delay_is_read_from_the_error_body(fake_time) -> None:
+    providers = Providers(gemini=[gemini_429("14s")])
+    step = (await run(make(providers)))[-1]
+    assert step.text == "gemini" and fake_time.sleeps == [15.0]
+    assert step.failures == [Failure("Gemini", "gemini-3.5-flash-lite", "http", 429, 15.0)]
+    assert step.waited == 15.0
+
+
+async def test_a_cooldown_outlives_the_call_that_met_it(fake_time) -> None:
+    providers = Providers(gemini=[gemini_429("34s")])
+    llm = make(providers, groq_api_key="q")
+    for _ in range(3):
+        assert (await run(llm))[-1].provider == "Groq"
+    assert providers.calls == ["gemini", "groq", "groq", "groq"] and fake_time.sleeps == []
+    fake_time.now += 36
+    assert (await run(llm))[-1].provider == "Gemini"
+
+
+async def test_a_429_without_a_hint_goes_straight_to_a_ready_fallback(fake_time) -> None:
+    providers = Providers(gemini=[httpx.Response(429)] * 3)
+    llm = make(providers, groq_api_key="q", llm_backoff_seconds=1.0)
+    await run(llm)
+    await run(llm)
+    assert providers.calls == ["gemini", "groq", "groq"] and fake_time.sleeps == []
+
+
+async def test_calls_are_paced_to_the_provider_limit(fake_time) -> None:
+    sent: list[float] = []
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        sent.append(fake_time.now)
+        # Retries count too: every fourth request fails.
+        return httpx.Response(503) if len(sent) % 4 == 0 else sse(gemini({"text": "ok"}))
+
+    llm = make(handler, gemini_requests_per_minute=5)
+    for _ in range(12):
+        await run(llm)
+    assert len(sent) == 15
+    for start in sent:
+        assert sum(start <= at < start + 60 for at in sent) <= 5
+
+
+async def test_pacing_uses_a_ready_fallback_and_can_be_turned_off(fake_time) -> None:
+    providers = Providers()
+    llm = make(providers, groq_api_key="q", gemini_requests_per_minute=2)
+    for _ in range(3):
+        await run(llm)
+    assert providers.calls == ["gemini", "gemini", "groq"]
+
+    providers = Providers()
+    llm = make(providers, gemini_requests_per_minute=0)
+    for _ in range(40):
+        await run(llm)
+    assert fake_time.sleeps == []
+
+
+async def test_turns_waiting_together_take_separate_slots(fake_time) -> None:
+    llm = make(Providers(), gemini_requests_per_minute=1, llm_max_wait_seconds=200)
+    streams = [llm.stream("system", [UserMessage("hi")], TOOLS) for _ in range(3)]
+    for stream in streams:
+        await anext(stream)
+    assert fake_time.sleeps == [RATE_WINDOW_SECONDS] * 2
+    for stream in streams:
+        await stream.aclose()
+
+
+async def test_a_long_wait_is_waited_out_when_the_fallback_is_broken(fake_time) -> None:
+    providers = Providers(gemini=[gemini_429("30s")], groq=[httpx.Response(401)])
+    step = (await run(make(providers, groq_api_key="q")))[-1]
+    assert step.text == "gemini" and providers.calls == ["gemini", "groq", "gemini"]
+    assert fake_time.sleeps == [31.0]
+    assert [failure.status for failure in step.failures] == [429, 401]
+
+
+async def test_when_everyone_is_limited_the_soonest_is_waited_for(fake_time) -> None:
+    providers = Providers(gemini=[gemini_429("50s")], groq=[limited("20")])
+    step = (await run(make(providers, groq_api_key="q")))[-1]
+    assert step.provider == "Groq" and fake_time.sleeps == [20.0]
+
+
+async def test_a_limit_that_outlasts_backoff_gets_one_try_after_the_window(fake_time) -> None:
+    providers = Providers(gemini=[httpx.Response(429)] * 3)
+    step = (await run(make(providers, llm_backoff_seconds=1.0)))[-1]
+    assert step.text == "gemini" and len(providers.calls) == 4
+    assert fake_time.sleeps[-1] == RATE_WINDOW_SECONDS
+
+
+async def test_waiting_is_bounded_and_a_known_limit_costs_no_request(fake_time) -> None:
+    providers = Providers(gemini=[limited("3600")])
+    llm = make(providers)
+    with pytest.raises(LLMError) as first:
+        await run(llm)
+    assert first.value.status == 429 and first.value.failures[0].retry_after == 3600
+    with pytest.raises(LLMError, match="rate limited for another 3600 s") as second:
+        await run(llm)
+    assert second.value.failures[0].kind == "cooldown"
+    assert len(providers.calls) == 1 and fake_time.sleeps == []
+
+
+async def test_a_spent_daily_quota_is_not_retried_after_seconds(fake_time) -> None:
+    providers = Providers(gemini=[gemini_429("34s", window="PerDay")])
+    llm = make(providers, groq_api_key="q")
+    await run(llm)
+    fake_time.now += 60
+    await run(llm)
+    assert providers.calls == ["gemini", "groq", "groq"]
+
+
+# --- Changing provider inside a turn ---
+
+
+async def test_a_turn_returns_to_gemini_when_its_fallback_is_limited(fake_time) -> None:
+    call = {"functionCall": {"id": "g1", "name": "view_cart", "args": {}}, "thoughtSignature": "s"}
+    piece = {"index": 0, "id": "q1", "function": {"name": "view_cart", "arguments": "{}"}}
+    providers = Providers(
+        gemini=[sse(gemini(call)), gemini_429("20s")],
+        groq=[sse({"choices": [{"delta": {"tool_calls": [piece]}}]}), limited("40")],
+    )
+    llm = make(providers, groq_api_key="q")
+    messages = [UserMessage("hi")]
+    prefer = None
+    for expected in ("Gemini", "Groq", "Gemini"):
+        step = (await run(llm, messages, prefer=prefer))[-1]
+        assert step.provider == expected
+        prefer = step.provider
+        messages += [
+            ModelMessage(step.text, step),
+            ToolMessage([(call, {"ok": True}) for call in step.tool_calls]),
+        ]
+    assert providers.calls == ["gemini", "gemini", "groq", "groq", "gemini"]
+    own, foreign = (providers.bodies[-1]["contents"][i]["parts"] for i in (1, 3))
+    assert own == [call], "Gemini's own signature is untouched"
+    assert foreign == [
+        {
+            "functionCall": {"id": "q1", "name": "view_cart", "args": {}},
+            "thoughtSignature": "skip_thought_signature_validator",
+        }
+    ]
+    answer = providers.bodies[-1]["contents"][4]["parts"][0]["functionResponse"]
+    assert (answer["id"], answer["name"]) == ("q1", "view_cart")
+
+
+async def test_only_the_first_foreign_call_of_a_step_is_signed() -> None:
+    providers = Providers()
+    calls = [ToolCall("a", "view_cart", {}), ToolCall("b", "view_cart", {})]
+    step = Step(text="Looking", tool_calls=calls)
+    history = [
+        UserMessage("hi"),
+        ModelMessage("Looking", step),
+        ToolMessage([(call, {}) for call in calls]),
+    ]
+    await run(make(providers), history)
+    parts = providers.bodies[0]["contents"][1]["parts"]
+    assert parts[0] == {"text": "Looking"}
+    assert ["thoughtSignature" in part for part in parts[1:]] == [True, False]
+
+
+async def test_staying_is_by_provider_not_by_model_name() -> None:
+    providers = Providers()
+    llm = make(
+        providers,
+        gemini_api_key="",
+        groq_api_key="q",
+        openrouter_api_key="o",
+        openrouter_model="openai/gpt-oss-120b",
+    )
+    assert (await run(llm, prefer="OpenRouter"))[-1].provider == "OpenRouter"
+    assert providers.calls == ["openrouter"]
+
+
+# --- OpenAI-compatible details ---
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        *({"code": code, "message": "no"} for code in (400, 401, 402, 403, 404)),
+        {"code": "402", "message": "no"},
+        {"code": "tool_use_failed", "type": "invalid_request_error", "status_code": 400},
+        {"type": "authentication_error"},
+        {"message": "no", "metadata": {"error_type": "payment_required"}},
+    ],
+)
+@pytest.mark.parametrize("key", ["groq_api_key", "openrouter_api_key"])
+async def test_permanent_stream_errors_are_not_retried(error, key) -> None:
+    providers = Providers()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        providers(request)
+        return sse({"error": error, "choices": [{"delta": {"content": ""}}]})
+
+    with pytest.raises(LLMError) as raised:
+        await run(make(handler, gemini_api_key="", **{key: "k"}))
+    assert len(providers.calls) == 1 and 400 <= raised.value.status < 405
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"code": 503, "message": "busy"},
+        {"code": "rate_limit_exceeded", "type": "tokens"},
+        {"code": "server_error", "message": "Provider disconnected"},
+        "upstream went away",
+    ],
+)
+async def test_transient_stream_errors_are_retried(error, fake_time) -> None:
+    providers = Providers(groq=[sse({"error": error})])
+    items = await run(make(providers, gemini_api_key="", groq_api_key="q"))
+    assert items[-1].text == "groq" and len(providers.calls) == 2
+
+
+async def test_max_tokens_goes_to_openrouter_only() -> None:
+    providers = Providers()
+    await run(make(providers, gemini_api_key="", groq_api_key="q"))
+    await run(make(providers, gemini_api_key="", openrouter_api_key="o"))
+    await run(
+        make(providers, gemini_api_key="", openrouter_api_key="o", openrouter_max_tokens=0)
+    )
+    assert [body.get("max_tokens") for body in providers.bodies] == [None, 2048, None]
+
+
+async def test_a_reply_cut_off_by_its_limit_is_not_repeated() -> None:
+    piece = {"index": 0, "id": "t", "function": {"name": "view_cart", "arguments": '{"a'}}
+    for delta in ({"content": ""}, {"tool_calls": [piece]}):
+        cut = sse({"choices": [{"delta": delta, "finish_reason": "length"}]})
+        providers = Providers(openrouter=[cut])
+        with pytest.raises(LLMError, match="finish reason: length"):
+            await run(make(providers, gemini_api_key="", openrouter_api_key="o"))
+        assert len(providers.calls) == 1
+
+
+# --- Settings and parsing ---
+
+
+@pytest.mark.parametrize(
+    ("value", "seconds"),
+    [("2", 2.0), (" 7.66 ", 7.66), ("0", 0.0)]
+    + [(bad, None) for bad in ("1_0", "1e3", "+5", "-5", "nan", "inf", "٣", "9" * 400, "", None)],
+)
+def test_retry_after_accepts_only_plain_seconds(value, seconds) -> None:
+    assert _parse_retry_after(value) == seconds
+
+
+@pytest.mark.parametrize(
+    "field", ["llm_backoff_seconds", "llm_max_backoff_seconds", "llm_max_wait_seconds"]
+)
+@pytest.mark.parametrize("value", [-1, float("nan"), float("inf")])
+def test_waits_cannot_be_negative_or_endless(field, value) -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **{field: value})
+    assert getattr(Settings(_env_file=None, **{field: 0}), field) == 0
