@@ -174,8 +174,8 @@ The Groq prices are higher than the ones in the original plan.
 | "Your usual", from the most frequent order | Built |
 | Live tracking inside chat | Built |
 | Time-of-day suggestions | Built |
-| Voice input and spoken replies | Built with the browser's speech APIs; not tested with a microphone |
-| Hinglish | Limits, allergies, and yes/no are parsed in code and tested; the model's replies are untested |
+| Voice input and spoken replies | Built with the browser's speech APIs; checked with a microphone |
+| Hinglish | Built. Limits, allergies, and yes/no are parsed in code. A live Hinglish request searched, previewed, and replied in Hinglish |
 | Group orders | Not built |
 
 ## Layout
@@ -198,3 +198,34 @@ data/raw/               the official dataset, unchanged
 3. Ask "what's in my cart?", then reply "yes". The order is still placed, and tracking starts in the chat.
 4. Raise the quantity until the total passes ₹2,000 and show the second confirmation.
 5. Create a token in the profile menu and place an order from MCP Inspector on the same account.
+
+## Test logins
+
+There is no shared demo password in the repo.
+
+- On the website, **Look around as a guest** signs you in with a throwaway profile.
+- Or sign up with any email and a password of at least 8 characters.
+- For MCP and the automated checks, `POST /api/eval/token` creates a fresh user and returns a token. See [Get a test token](#get-a-test-token).
+
+## Environment example
+
+The sample settings are in [`twiggy-genie-project/twiggy-genie/backend/.env.example`](twiggy-genie-project/twiggy-genie/backend/.env.example) and [`twiggy-genie-project/twiggy-genie/web/.env.example`](twiggy-genie-project/twiggy-genie/web/.env.example). Copy the backend file to `.env` and add `GEMINI_API_KEY` or `GROQ_API_KEY` only in that local copy. Key values are left empty in the committed examples.
+
+## AI usage log
+
+- **Claude Opus 5.6**, through a Cursor coding agent, wrote and revised the application code.
+- **Grok Bot** was used for planning, review against the brief, deployment guidance, and documentation.
+- **Gemini** (`gemini-3.5-flash-lite`) is the model inside the running app, with Groq and OpenRouter as fallbacks. It is not the tool that wrote the project.
+
+I reviewed the generated code, ran the tests and evals, and can explain the design.
+
+## Submission checklist
+
+- The GitHub repo is public and was created after the brief unlocked.
+- No secrets are committed. API keys stay in local `.env` files or the host dashboard, and the `.env.example` files have empty key fields.
+- The live website is https://twiggy-genie-kappa-beryl.vercel.app/ and works without signing in first.
+- This README covers setup, the `.env.example` files, test logins, feature status, and the AI usage log.
+- [ARCHITECTURE.md](twiggy-genie-project/twiggy-genie/ARCHITECTURE.md) has the system diagram and the design choices. The data model is the SQLAlchemy models in `twiggy-genie-project/twiggy-genie/backend/app/models.py`: users, profiles, tokens, restaurants, dishes, carts, confirmations, recheck tokens, orders, and chat state.
+- The required endpoint `POST /api/eval/token` and the eight MCP tool names are unchanged: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, and `cancel_order`.
+
+Deployment steps are in [docs/DEPLOYMENT.md](twiggy-genie-project/twiggy-genie/docs/DEPLOYMENT.md).
