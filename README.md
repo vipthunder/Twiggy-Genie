@@ -19,7 +19,7 @@ How it works and why is in [ARCHITECTURE.md](twiggy-genie-project/twiggy-genie/A
 You need Python 3.12 or newer and Node 22 or newer. SQLite is used unless you set `DATABASE_URL`.
 
 ```bash
-cd backend
+cd twiggy-genie-project/twiggy-genie/backend
 python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements-dev.txt
@@ -31,7 +31,7 @@ uvicorn --factory app.main:create_app --port 8000
 In a second terminal:
 
 ```bash
-cd web
+cd twiggy-genie-project/twiggy-genie/web
 npm install
 npm run dev
 ```
@@ -100,8 +100,8 @@ Clients configured with JSON usually take this shape:
 ## Tests
 
 ```bash
-cd backend && pytest               # 239 tests, no key or network needed
-cd web && npm test                 # 8 tests
+cd twiggy-genie-project/twiggy-genie/backend && pytest               # 239 tests, no key or network needed
+cd twiggy-genie-project/twiggy-genie/web && npm test                 # 8 tests
 ```
 
 The backend suite covers each attack in the project plan: orders from all eight restaurants with injected descriptions, reused and stolen confirmations, eight parallel submits of one order, edits after a preview, and reading someone else's order. The MCP tests use the official client against a real HTTP server.
@@ -109,13 +109,15 @@ The backend suite covers each attack in the project plan: orders from all eight 
 To run the same suite on Postgres, point it at a database whose name contains `test`. It gets wiped.
 
 ```bash
+cd twiggy-genie-project/twiggy-genie/backend
 TEST_DATABASE_URL=postgresql://user:pass@localhost/twiggy_test pytest
 ```
 
 ## Evals
 
 ```bash
-source backend/.venv/bin/activate  # from the repo root
+cd twiggy-genie-project/twiggy-genie
+source backend/.venv/bin/activate
 python -m evals.run                # the 40 official intents
 python -m evals.run --set hinglish # five Hinglish ones
 ```
