@@ -3,10 +3,13 @@
 import asyncio
 import json
 import logging
+import math
+import random
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -31,9 +34,38 @@ PRICES_FROM_2027 = {"gemini-3.8-flash": (1.50, 7.50)}
 
 
 class LLMError(Exception):
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(
+        self, message: str, *, retryable: bool = False, retry_after: float | None = None
+    ) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.retry_after = retry_after
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """Parse an HTTP Retry-After header (delta-seconds or HTTP-date) into non-negative seconds."""
+    if not value:
+        return None
+    raw = value.strip()
+    try:
+        seconds = float(raw)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        return max(0.0, (when - datetime.now(UTC)).total_seconds())
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+def _retry_delay(base: float, max_delay: float, attempt: int) -> float:
+    """Bounded exponential backoff with equal jitter (0.5x..1.0x of the capped delay)."""
+    capped = min(base * 2**attempt, max_delay)
+    if capped <= 0:
+        return 0.0
+    return capped * (0.5 + 0.5 * random.random())
 
 
 class LLMNotConfigured(LLMError):
@@ -130,10 +162,20 @@ class Provider(ABC):
             async with self._client.stream("POST", url, headers=headers, json=body) as response:
                 if response.status_code != 200:
                     detail = (await response.aread()).decode(errors="replace")[:500]
-                    logger.warning("%s returned %s: %s", self.name, response.status_code, detail)
+                    raw_retry_after = response.headers.get("retry-after")
+                    retry_after = _parse_retry_after(raw_retry_after)
+                    logger.warning(
+                        "%s returned %s (retry-after=%s): %s",
+                        self.name,
+                        response.status_code,
+                        raw_retry_after,
+                        detail,
+                    )
+                    retryable = response.status_code in RETRYABLE
                     raise LLMError(
                         f"{self.name} returned HTTP {response.status_code}",
-                        retryable=response.status_code in RETRYABLE,
+                        retryable=retryable,
+                        retry_after=retry_after if retryable else None,
                     )
                 async for line in response.aiter_lines():
                     data = line.removeprefix("data:").strip()
@@ -390,8 +432,11 @@ class LLM:
             raise LLMNotConfigured("No model API key is set.")
         names = [provider.model for provider in self.providers]
         start = names.index(prefer) if prefer in names else 0
+        providers = self.providers[start:]
+        max_delay = self._settings.llm_max_backoff_seconds
         last: LLMError | None = None
-        for provider in self.providers[start:]:
+        for index, provider in enumerate(providers):
+            has_fallback = index + 1 < len(providers)
             for attempt in range(self._settings.llm_max_attempts):
                 streamed = False
                 try:
@@ -406,6 +451,17 @@ class LLM:
                         yield Restart()
                     if not exc.retryable:
                         break
+                    if (
+                        exc.retry_after is not None
+                        and has_fallback
+                        and exc.retry_after > max_delay
+                    ):
+                        break
+                    delay = (
+                        min(exc.retry_after, max_delay)
+                        if exc.retry_after is not None
+                        else _retry_delay(self._settings.llm_backoff_seconds, max_delay, attempt)
+                    )
                 if attempt + 1 < self._settings.llm_max_attempts:
-                    await asyncio.sleep(self._settings.llm_backoff_seconds * 2**attempt)
+                    await asyncio.sleep(delay)
         raise last or LLMError("No model answered.")

@@ -69,6 +69,7 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 60.0
     llm_max_attempts: int = 3
     llm_backoff_seconds: float = 1.0
+    llm_max_backoff_seconds: float = 10.0
     genie_max_steps: int = 10
     chat_turns_per_minute: int = 30
     auth_attempts_per_minute: int = 20

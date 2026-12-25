@@ -219,3 +219,154 @@ def test_prices() -> None:
     assert cost_usd(usage, date(2026, 12, 31)) == pytest.approx(4.50)
     assert cost_usd(usage, date(2027, 1, 1)) == pytest.approx(9.00)
     assert cost_usd(Usage("mystery", 1, 1)) is None
+
+
+async def test_gemini_429_respects_retry_after(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("app.genie.llm.asyncio.sleep", fake_sleep)
+
+    # Short Retry-After is honored directly and retries Gemini.
+    replies = [
+        httpx.Response(429, headers={"Retry-After": "2"}),
+        sse(gemini({"text": "Recovered"})),
+    ]
+    items = await run(make(lambda _: replies.pop(0), llm_backoff_seconds=1.0))
+    assert items[-1].text == "Recovered"
+    assert sleeps == [2.0]
+
+    # Long Retry-After fails over immediately when a fallback provider exists.
+    sleeps.clear()
+    hosts: list[str] = []
+
+    def handler_long_with_fallback(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if "google" in request.url.host:
+            return httpx.Response(429, headers={"Retry-After": "30"})
+        return sse({"choices": [{"delta": {"content": "Groq handled it"}}]})
+
+    items = await run(
+        make(
+            handler_long_with_fallback,
+            groq_api_key="q",
+            llm_backoff_seconds=1.0,
+            llm_max_backoff_seconds=10.0,
+        )
+    )
+    assert items[-1].text == "Groq handled it"
+    assert hosts == ["generativelanguage.googleapis.com", "api.groq.com"]
+    assert sleeps == []
+
+    # Without a fallback provider, Retry-After is capped at llm_max_backoff_seconds.
+    sleeps.clear()
+    replies = [
+        httpx.Response(429, headers={"Retry-After": "60"}),
+        sse(gemini({"text": "Eventually ok"})),
+    ]
+    items = await run(
+        make(lambda _: replies.pop(0), llm_backoff_seconds=1.0, llm_max_backoff_seconds=10.0)
+    )
+    assert items[-1].text == "Eventually ok"
+    assert sleeps == [10.0]
+
+
+async def test_gemini_429_retry_after_http_date_and_invalid(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    from datetime import UTC, datetime, timedelta
+    from email.utils import format_datetime
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("app.genie.llm.asyncio.sleep", fake_sleep)
+    monkeypatch.setattr("app.genie.llm.random.random", lambda: 1.0)
+
+    future = format_datetime(datetime.now(UTC) + timedelta(seconds=3), usegmt=True)
+    replies = [
+        httpx.Response(429, headers={"Retry-After": future}),
+        httpx.Response(429, headers={"Retry-After": "not-a-delay"}),
+        sse(gemini({"text": "Done"})),
+    ]
+    items = await run(make(lambda _: replies.pop(0), llm_backoff_seconds=1.0))
+    assert items[-1].text == "Done"
+    assert len(sleeps) == 2
+    assert 0.0 < sleeps[0] <= 3.5
+    assert sleeps[1] == 2.0
+
+
+async def test_gemini_429_without_retry_after_uses_bounded_jittered_backoff(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    sleeps: list[float] = []
+    samples = iter([0.0, 1.0, 0.5])
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("app.genie.llm.asyncio.sleep", fake_sleep)
+    monkeypatch.setattr("app.genie.llm.random.random", lambda: next(samples))
+
+    replies = [
+        httpx.Response(429),
+        httpx.Response(429),
+        httpx.Response(429),
+        sse(gemini({"text": "Fourth try"})),
+    ]
+    items = await run(
+        make(
+            lambda _: replies.pop(0),
+            llm_backoff_seconds=1.0,
+            llm_max_backoff_seconds=2.5,
+            llm_max_attempts=4,
+        )
+    )
+    assert items[-1].text == "Fourth try"
+    assert sleeps == [0.5, 2.0, 1.875]
+
+
+async def test_gemini_503_retries_with_backoff_and_falls_back(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    sleeps: list[float] = []
+    hosts: list[str] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("app.genie.llm.asyncio.sleep", fake_sleep)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if "google" in request.url.host:
+            return httpx.Response(503)
+        return sse({"choices": [{"delta": {"content": "Fallback after 503"}}]})
+
+    items = await run(
+        make(handler, groq_api_key="q", llm_backoff_seconds=1.0, llm_max_backoff_seconds=10.0)
+    )
+    assert items[-1].text == "Fallback after 503"
+    assert hosts == ["generativelanguage.googleapis.com"] * 3 + ["api.groq.com"]
+    assert len(sleeps) == 2
+    assert 0.5 <= sleeps[0] <= 1.0
+    assert 1.0 <= sleeps[1] <= 2.0
+
+
+async def test_gemini_permanent_400_falls_back_without_sleeping(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    sleeps: list[float] = []
+    hosts: list[str] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("app.genie.llm.asyncio.sleep", fake_sleep)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if "google" in request.url.host:
+            return httpx.Response(400, headers={"Retry-After": "5"})
+        return sse({"choices": [{"delta": {"content": "Fallback after 400"}}]})
+
+    items = await run(make(handler, groq_api_key="q", llm_backoff_seconds=1.0))
+    assert items[-1].text == "Fallback after 400"
+    assert hosts == ["generativelanguage.googleapis.com", "api.groq.com"]
+    assert sleeps == []
