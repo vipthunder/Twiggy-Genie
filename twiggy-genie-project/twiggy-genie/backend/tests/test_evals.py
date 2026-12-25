@@ -127,6 +127,7 @@ def test_refusals_must_be_checked_and_said_out_loud() -> None:
         ).misses
 
     assert misses("There's no soy-free Chinese food here. Try a biryani?", [SEARCH]) == []
+    assert misses("I couldn’t find any soy-free Chinese food here.", [SEARCH]) == []
     assert "without checking" in misses("There's no soy-free Chinese food here.", [])[0]
     assert "didn't say" in misses("Here is a lovely biryani!", [SEARCH])[0]
 
