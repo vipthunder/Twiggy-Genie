@@ -21,6 +21,28 @@ Three clients, one set of rules. Nothing can change a cart or place an order wit
 
 Genie calls `/mcp` with the user's own token through the official MCP client. The transport is in-process, but the authentication, schemas, and tools are the ones outside clients get. It also reads the profile and cart directly to build its prompt.
 
+
+## Data model
+
+The tables are defined in `backend/app/models.py`. Every cart, order, token, and chat row belongs to one user.
+
+| Table | What it stores |
+|---|---|
+| `users` | Account id, email, name, and password hash. Eval users have no password and sign in only with their token. |
+| `profiles` | City, address, coordinates, diet (`veg`, `jain`, `eggetarian`, `nonveg`), allergens, and default budget. |
+| `api_tokens` | Hashed bearer tokens, their kind, expiry, and revocation. |
+| `restaurants` | Catalogue restaurants, including city, cuisine, rating, hours, and `is_open`. The description is stored but never returned. |
+| `dishes` | Menu items: veg type, Jain-friendly flag, spice, allergens, price, prep time, and rating. |
+| `carts` | One cart per user, the restaurant it belongs to, stated allergen exclusions, and `lock_seq`, which serializes that user's writes. |
+| `cart_items` | Dish and quantity in a user's cart. |
+| `recheck_tokens` | The first step for an order above ₹2,000, bound to the user, cart hash, and address hash. |
+| `confirmations` | The preview's confirmation id, bound to the user, cart hash, and address hash, with expiry, use, and invalidation. |
+| `orders` | A placed order. `confirmation_id` is unique, so one confirmation cannot create two orders. Status is derived from `placed_at` and `cancelled_at`. |
+| `order_items` | A snapshot of the dish name, price, and quantity at the time of the order. |
+| `order_events` | The status timeline for an order. |
+| `chat_messages` | Genie conversation turns, including tool calls. |
+| `genie_state` | What Genie keeps in the database rather than in the model's context: the pending preview, and limits the user stated in chat. |
+
 ## Placing an order
 
 ```
@@ -113,3 +135,17 @@ Each stage's time is `placed_at` plus a fixed offset, computed when someone look
 - Rate limits, model pacing, and the per-user chat lock are per process. Run one worker, or move them to shared storage first. Order safety doesn't depend on either.
 - `POST /api/eval/token` creates users without a sign-in, as judging requires. Set `ENABLE_EVAL_TOKEN=false` afterwards.
 - Search filters the city's dishes in Python. That's fine for 3,000 dishes and would need indexing for many more.
+
+## Trade-offs
+
+- **Rules in code, not in the prompt.** Diet, allergens, budget, and the yes-gate are enforced by `CommerceService`. This is stricter than trusting the model, and it means a prompt change cannot weaken those rules.
+- **One service for REST, MCP, and Genie.** All three clients go through the same service, so a rule is written once. The cost is that every client depends on that layer.
+- **Own tool loop instead of an agent framework.** The loop can hide `place_order` and confirmation ids from the model. A framework would be quicker to adopt, but it would hide some of that control.
+- **Confirmation bound to the cart and address.** The placed order is exactly the preview the user saw. Editing the cart invalidates the preview, so the user has to preview again.
+- **Descriptions stay in the database.** Restaurant descriptions can contain prompt injections, so no response schema returns them. Clients cannot show that text.
+- **Status from the clock, not a worker.** Order status is computed from `placed_at`, so there is no background job and the timeline stays consistent. It is a simulation, not a real kitchen.
+- **One process.** Rate limits, model pacing, and the chat lock live in memory, which keeps the deployment to one task. Running several tasks would need shared storage. Order safety does not depend on this, because it lives in the database.
+- **SQLite locally, Postgres in production.** Local runs and tests need no database server. Production uses Neon Postgres.
+- **Token in `localStorage`.** The website and the API are on different domains, so the browser token is kept in `localStorage`. A script injected into the page could read it, which is why chat Markdown does not allow raw HTML.
+- **Search in Python.** Filtering the city's dishes in Python is simple and fine for 3,000 dishes. A much larger catalogue would need database indexes or full-text search.
+- **Outside MCP clients.** If a client supports elicitation, `place_order` asks the person. A client that does not support it can place a previewed order without that extra ask. The server still requires a valid confirmation tied to that user and cart.
